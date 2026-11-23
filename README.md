@@ -55,6 +55,7 @@ Or open the [quickstart notebook](examples/quickstart.ipynb) in Colab — no ins
 │   ├── surrogate/
 │   │   ├── DANSur_HM_jitted.pt     # Trained TorchScript model (~41 MB), bundled
 │   │   ├── sur_utils.py            # DANSur evaluator class (inference)
+│   │   ├── fastnet.py              # Network backends (compiled / eager / TorchScript), cache, `dansur` CLI
 │   │   ├── waveform_generation.py  # Waveform generation utilities (22-mode)
 │   │   └── waveform_generation_HM.py  # Waveform generation (higher-mode)
 │   ├── training/
@@ -138,6 +139,37 @@ and is fastest on CPU, so prefer the CPU for one-at-a-time use such as bilby sam
 
 See [`examples/waveform_example.py`](examples/waveform_example.py) for a runnable script
 with plotting, and [`examples/quickstart.ipynb`](examples/quickstart.ipynb) for a notebook.
+
+### Fast backends
+
+The network runs through one of several backends, chosen with `DANSur(backend=...)`:
+
+| backend | what it is | speed |
+|---|---|---|
+| `"auto"` (default) | `"aoti"` on a GPU when possible, else `"eager"` | |
+| `"aoti"` | the network compiled for your GPU with AOTInductor | ~2.5x the TorchScript model |
+| `"eager"` | plain PyTorch (stacked matmuls, `torch.polar`); no compiler needed | ~2x on GPU and CPU |
+| `"torchscript"` | the bundled TorchScript export, as in earlier releases | reference |
+
+All agree with `"torchscript"` to float32 rounding (max |Δh| / max |h| ~10⁻⁵ for the strain, up to a
+few 10⁻³ for the raw network modes); use `backend="torchscript"` to reproduce earlier results bit for bit.
+
+The first time `DANSur(device="cuda")` runs on a machine, it compiles the network for that GPU
+(about a minute, with a message), then caches it: later runs load it in 1–2 s. The cache is keyed
+on GPU architecture and torch / CUDA / Triton versions, so it rebuilds by itself after an upgrade.
+If compiling is not possible (no Triton, old torch), it falls back to `"eager"` with a warning.
+Concurrent jobs share one build.
+
+```bash
+dansur build          # compile now, e.g. at the start of a GPU job, instead of on first use
+dansur info           # backends available here, cache directory, cached builds
+dansur check          # agreement and speed of every backend on this machine
+dansur clear-cache
+```
+
+The cache lives in `$DANSUR_CACHE_DIR` (default `~/.cache/dansur`; point it to scratch space on
+clusters with small home quotas). `DANSUR_AOTI=0` turns compiling off. `dansur` is installed with
+the package; `python -m dansur.surrogate.fastnet` is the same command.
 
 ### Using DANSur_HM in bilby
 

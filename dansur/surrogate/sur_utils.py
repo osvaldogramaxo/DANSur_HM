@@ -138,7 +138,7 @@ class DANSur(SurrogateEvaluator):
 
 
     def __init__(self, modes_list = [(2, 2), (3, 3), (2, 1), (4, 4), (3, 2), (5, 5), (4, 3)], device='cpu', path=None,
-                 hybridize=False):
+                 hybridize=False, backend='auto'):
         """
         gwsurrogate-style wrapper for DANSur_HM. Intrinsic parameters are mass ratio (q) and aligned spins (chiA0, chiB0).
         Single waveforms: q, chiA0, chiB0 are floats (or spins as [0, 0, chiz]).
@@ -148,10 +148,15 @@ class DANSur(SurrogateEvaluator):
             covers only the last ~4000 M) with the IMRPhenomT(HM) inspiral; see hybridise(). Off by
             default for now: samples before the network grid are then zero, as before. Without
             `times`, the network grid is returned as is.
+        backend: how the network runs (see dansur.surrogate.fastnet). 'auto' (default): on CUDA a network compiled
+            for this GPU (built on first use, ~1 min, then cached), on CPU plain PyTorch; 'eager': plain PyTorch;
+            'aoti': the compiled network; 'torchscript': the original TorchScript export (earlier results bit for
+            bit). The others agree with it to float32 rounding and are ~2-2.5x faster.
         """
         self.name = 'DANSur'
         self.device = device
         self.hybridize = hybridize
+        self.backend = backend
 
         # load the dimensionless surrogate
         self._sur_dimless = self._load_dimless_surrogate(path)
@@ -176,7 +181,7 @@ class DANSur(SurrogateEvaluator):
         
         self.modes_list = modes_list
         
-        print('Loaded %s model'%self.name + ' on %s'%self.device)
+        print(f'Loaded {self.name} model on {self.device} (backend: {self.backend_info["backend"]})')
           #!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     def amp_phase(self,h):
         """Get amplitude and phase of waveform, h = A*exp(i*phi)"""
@@ -405,27 +410,12 @@ class DANSur(SurrogateEvaluator):
         return (domain * t_scale.to(dev)[:, None] if times is None else None), out
 
     def _load_dimless_surrogate(self, path=None):
-        """
-        This function, which must be overriden for each derived class of
-        SurrogateEvaluator, handles the loading of the dimensionless surrogate.
-        This should return the loaded surrogate.
-        The loaded surrogate should have a __call__ function that returns the
-        dimensionless time/frequency array and dimensionless waveform modes.
-        The return value of this functions will be stored as
-        self._sur_dimless()
-        The __call__ function of self._sur_dimless() should take all inputs
-        passed to this._sur_dimless() in the __call__ function of this class.
-        See NRHybSur3dq8 for an example.
-        """
-        if path is None:
-            path = os.path.join(os.path.dirname(__file__), 'DANSur_HM_jitted.pt')
-        DANSurModel = torch.jit.load(path, map_location=self.device)
-        # The exported invPCA layers store the export device as a string and move
-        # their inputs and bases there on every call; map_location doesn't update it.
-        for module in DANSurModel.modules():
-            if hasattr(module, 'device'):
-                module.device = str(self.device)
-        return DANSurModel
+        """The network: (n, 3) float32 (q, chi1z, chi2z) -> (n, n_modes, L) complex64 modes on the native grid,
+        through the backend chosen in __init__ (see dansur.surrogate.fastnet.load_network). Stored as
+        self._sur_dimless; self.backend_info records the backend actually used."""
+        from .fastnet import load_network
+        net, self.backend_info = load_network(self.device, path, self.backend)
+        return net
     def _get_intrinsic_parameters(self, q, chiA0, chiB0, precessing_opts,
             tidal_opts, par_dict):
         """

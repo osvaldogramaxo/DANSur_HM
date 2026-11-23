@@ -29,6 +29,9 @@ dependencies = [
     "torch>=2.9.0",
 ]
 
+[project.scripts]
+dansur = "dansur.surrogate.fastnet:main"
+
 [project.optional-dependencies]
 bilby = [
     "bilby>=2.7.0",
