@@ -84,8 +84,11 @@ def _eager(path, device):
     m = StackedNet(sd, n).eval()
 
     def net(x):
+        # Fresh, aligned float32 copy: on CPU the batched matmuls round differently for transposed or unaligned
+        # inputs (DANSur passes a transpose; slices of a batch start unaligned), ~3e-5 relative, which made the
+        # bilby-source and batched PE paths disagree. The copy makes the result depend on the values only.
         with torch.no_grad():
-            return m(x).permute(1, 0, 2)
+            return m(x.to(dtype=torch.float32, memory_format=torch.contiguous_format, copy=True)).permute(1, 0, 2)
     return net
 
 
