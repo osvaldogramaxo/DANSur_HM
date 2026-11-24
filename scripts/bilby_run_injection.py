@@ -28,7 +28,7 @@ import lalsimulation as lalsim
 import torch
 
 from dansur.utils.utils import *
-from dansur.surrogate.sur_utils import DANSur
+from dansur.surrogate.sur_utils import DANSur, merger_reference
 from dansur.bilby_source import model_gen_func, dansur_convert
 from functools import wraps
 from gwsurrogate.surrogate import _sYlm
@@ -261,6 +261,12 @@ class SXSInjection:
         self.chi1z = float(spin1[-1])
         self.chi2z = float(spin2[-1])
 
+        # phi = orbital phase at the merger, the convention of the DANSur templates (merger_reference)
+        q_ge1 = max(self.q_sxs, 1.0 / self.q_sxs)
+        rot, _ = merger_reference(torch.as_tensor(self.t_dim_shifted), {lm: torch.as_tensor(h)[None] for lm, h in self.modes_data.items()},
+                                  torch.tensor([q_ge1]), torch.tensor([self.chi1z]), torch.tensor([self.chi2z]))
+        self.modes_data = {lm: h[0].numpy() for lm, h in rot.items()}
+
 def mode_sum(h_modes, theta, phi):
     h = 0.
     for (ell, m), h_mode in h_modes.items():
@@ -395,12 +401,8 @@ def main() -> None:
         peak_idx = np.argmin(np.abs(times_relative))
         h_modes_rolled = {mode: np.roll(h_modes_tapered[mode], -peak_idx) for mode in h_modes_tapered}
         
-        # Phase alignment to match conventions
-        h22_peak_phase = np.angle(h_modes_rolled[(2, 2)][0])
-        h_modes_aligned = {
-            (l, m): hlm * np.exp(-1j * (m / 2.0) * h22_peak_phase)
-            for (l, m), hlm in h_modes_rolled.items()
-        }
+        # The modes are referenced to the orbital phase at the merger in SXSInjection (merger_reference)
+        h_modes_aligned = h_modes_rolled
         
         # Apply amplitude scale
         h_modes_scaled = {mode: hlm * amp_scale for mode, hlm in h_modes_aligned.items()}
@@ -496,6 +498,11 @@ def main() -> None:
             
             out_no_inc['times'] = times_relative
             _, h_modes, _ = sur(**out_no_inc)
+            # phi = orbital phase at the merger, as for the DANSur templates and the injection (merger_reference)
+            chi1_r = float(np.ravel(out_no_inc['chiA0'])[-1]); chi2_r = float(np.ravel(out_no_inc['chiB0'])[-1])
+            rot, _ = merger_reference(torch.as_tensor(times_relative / t_scale), {lm: torch.as_tensor(h)[None] for lm, h in h_modes.items()},
+                                      torch.tensor([float(out_no_inc['q'])]), torch.tensor([chi1_r]), torch.tensor([chi2_r]))
+            h_modes = {lm: h[0].numpy() for lm, h in rot.items()}
             
             h_22 = h_modes[(2, 2)]
             peak_idx = np.argmax(np.abs(h_22))

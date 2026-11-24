@@ -129,6 +129,11 @@ t_s, h, _ = sur(q=q, chiA0=chi1z, chiB0=chi2z, M=60.0, dist_mpc=500.0, units="mk
 hp, hc = h.real, -h.imag
 ```
 
+**Phase convention:** `phi_ref` is the orbital phase at the merger (the peak of |h₂₂|), the same
+convention as the NR injections in `scripts/`. Its π ambiguity is resolved continuously from the inspiral, so
+waveforms vary smoothly with all parameters. `DANSur(phase_reference="start")` gives the earlier convention
+(phase at the start of the 4096 M grid).
+
 **Batches:** pass arrays of `q` and spins as `(N, 3)` vectors with zero in-plane
 components (e.g. `np.stack([zeros, zeros, chi1z], -1)`); outputs then have shape `(N, n_times)`.
 

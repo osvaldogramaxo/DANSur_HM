@@ -39,6 +39,57 @@ def pn_amplitude(l, m, v, q, chi1, chi2):
     return pn_amplitudes([(l, m)], v, q, chi1, chi2)[(l, m)]
 
 
+MERGER_ANCHOR = 3900.0  # M before the (2,2) peak where the orbital-phase branch is fixed from PN
+
+
+def merger_reference(t, modes, q, chi1, chi2, anchor=MERGER_ANCHOR):
+    """Re-reference the modes to the orbital phase at the merger: rotate h_lm -> h_lm exp(i m Phi_pk) so that the
+    (2,2) phase is zero at the peak of |h22| (refined between samples). Returns (rotated modes, Phi_pk).
+
+    The orbital phase is only defined up to pi by the (2,2) mode. Taking arg(h22)/2 at the peak would flip the odd-m
+    modes wherever that phase crosses +-pi, a seam in parameter space. Instead the branch is fixed `anchor` M before
+    the peak, in the inspiral, where the odd-m modes follow PN, h_lm ~ |h_lm| exp(i arg H_lm) exp(-i m Phi), and the
+    orbital phase is carried from there to the peak by unwrapping the (2,2) phase. The result is continuous in the
+    binary's parameters. The same function is applied to DANSur, to NR injections and to other models, so that all
+    share one phase convention.
+
+    t: (L,) or (n, L) uniform times in M; modes: {(l, m): (n, L) complex}, (2,2) included, -m modes allowed;
+    q >= 1, chi1 (heavier black hole), chi2: tensors of shape (n,)."""
+    h22 = modes[(2, 2)]
+    n, L = h22.shape
+    dev = h22.device
+    t = torch.as_tensor(t, dtype=torch.float64, device=dev)
+    t = t.expand(n, -1) if t.dim() == 1 else t
+    dt = t[:, 1] - t[:, 0]
+    g = lambda f, i: torch.gather(f, 1, i[:, None])[:, 0]
+    # peak of |h22|, refined with a parabola through the three highest samples
+    a = h22.abs()
+    i = a[:, 1:-1].argmax(-1) + 1
+    y0, y1, y2 = g(a, i - 1), g(a, i), g(a, i + 1)
+    den = y0 - 2 * y1 + y2
+    d = torch.where(den != 0, 0.5 * (y0 - y2) / torch.where(den != 0, den, torch.ones_like(den)), torch.zeros_like(den))
+    d = d.clamp(-0.5, 0.5)
+    t_pk = g(t, i) + d * dt
+    # unwrapped (2,2) phase, relative to the first sample
+    inc = torch.angle(h22[:, 1:] * h22[:, :-1].conj())
+    P = torch.cat([torch.zeros(n, 1, dtype=inc.dtype, device=dev), torch.cumsum(inc, -1)], -1)
+    P_pk = g(P, i) + d * torch.where(d >= 0, g(P, i + 1) - g(P, i), g(P, i) - g(P, i - 1))
+    # anchor in the inspiral; clamped to the first sample if the data start later
+    ia = torch.round((t_pk - anchor - t[:, 0]) / dt).long().clamp(0, L - 2)
+    phi0 = -torch.angle(g(h22, ia)) / 2  # orbital phase at the anchor, up to pi
+    v_a = (g(inc, ia).abs() / dt / 2) ** (1.0 / 3.0)
+    odd = [lm for lm in modes if lm[1] % 2 and lm[1] > 0]
+    score = torch.zeros(n, dtype=torch.float64, device=dev)
+    if odd:
+        H = pn_amplitudes(odd, v_a, q, chi1, chi2)
+        for (l, m) in odd:
+            hl = g(modes[(l, m)], ia)
+            score = score + torch.real(hl * torch.exp(1j * (m * phi0 - torch.angle(H[(l, m)]))))
+    phi_a = phi0 + math.pi * (score < 0)
+    phi_pk = phi_a - (P_pk - g(P, ia)) / 2
+    return {(l, m): h * torch.exp(1j * m * phi_pk)[:, None] for (l, m), h in modes.items()}, phi_pk
+
+
 def row_interpolator(t, domain):
     """Linear interpolation along rows, as np.interp(t[i], domain[i], f[i]) with zero
     outside each row's domain. t is (n, T), domain (n, L) increasing. Returns a function
@@ -138,7 +189,7 @@ class DANSur(SurrogateEvaluator):
 
 
     def __init__(self, modes_list = [(2, 2), (3, 3), (2, 1), (4, 4), (3, 2), (5, 5), (4, 3)], device='cpu', path=None,
-                 hybridize=False, backend='auto'):
+                 hybridize=False, backend='auto', phase_reference='merger'):
         """
         gwsurrogate-style wrapper for DANSur_HM. Intrinsic parameters are mass ratio (q) and aligned spins (chiA0, chiB0).
         Single waveforms: q, chiA0, chiB0 are floats (or spins as [0, 0, chiz]).
@@ -152,11 +203,17 @@ class DANSur(SurrogateEvaluator):
             for this GPU (built on first use, ~1 min, then cached), on CPU plain PyTorch; 'eager': plain PyTorch;
             'aoti': the compiled network; 'torchscript': the original TorchScript export (earlier results bit for
             bit). The others agree with it to float32 rounding and are ~2-2.5x faster.
+        phase_reference: what phi_ref refers to. 'merger' (default): the orbital phase at the peak of |h22|
+            (see merger_reference), the convention of the NR injections in scripts/; 'start': the orbital phase
+            at the start of the network's 4096 M grid, as in releases before 2026-11-24.
         """
         self.name = 'DANSur'
         self.device = device
         self.hybridize = hybridize
         self.backend = backend
+        if phase_reference not in ('merger', 'start'):
+            raise ValueError("phase_reference must be 'merger' or 'start'")
+        self.phase_reference = phase_reference
 
         # load the dimensionless surrogate
         self._sur_dimless = self._load_dimless_surrogate(path)
@@ -368,6 +425,9 @@ class DANSur(SurrogateEvaluator):
             if (l, m) != (2, 2):
                 hlm = hlm * torch.exp(1j * torch.angle(H[(l, m)]))[:, None]
             h_modes[(l, m)] = hlm
+        # phi_ref = orbital phase at the merger (continuous in the parameters; see merger_reference)
+        if self.phase_reference == 'merger':
+            h_modes, _ = merger_reference(base, h_modes, q, x[:, 1], x[:, 2])
 
         # Planck taper over the last taper_end_duration M
         if taper_end_duration is not None:
