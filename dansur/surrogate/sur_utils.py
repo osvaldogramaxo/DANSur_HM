@@ -263,6 +263,9 @@ def hybridise(t, base, h_modes, insp, window=HYBRID_WINDOW):
     return out
 
 
+NET_MODES = [(2, 2), (3, 3), (2, 1), (4, 4), (3, 2), (5, 5), (4, 3)]  # the network's output channels, in order
+
+
 class DANSur(SurrogateEvaluator):
 
 
@@ -533,14 +536,18 @@ class DANSur(SurrogateEvaluator):
         if getattr(self, '_post_k', None) is None:
             dev = self.device
             modes = [tuple(mode) for mode in self.modes_list]
+            if not set(modes) <= set(NET_MODES) or (2, 2) not in modes:
+                raise ValueError(f'modes_list must contain (2, 2) and only modes of {NET_MODES}, not {modes}')
             others = [lm for lm in modes if lm != (2, 2)]
             odd = [lm for lm in modes if lm[1] % 2 and lm[1] > 0]
             L = self._sur_dimless(torch.zeros(1, 3, device=dev)).shape[-1]
             self._post_k = dict(
                 modes=modes, others=others, odd=odd, k22=modes.index((2, 2)), L=L,
-                others_idx=torch.tensor([modes.index(lm) for lm in others], device=dev),
-                odd_idx=torch.tensor([modes.index(lm) for lm in odd], device=dev),
-                odd_in_others=torch.tensor([others.index(lm) for lm in odd], device=dev),
+                # network channels of the requested modes (None: all of them, in order)
+                net_idx=None if modes == NET_MODES else torch.tensor([NET_MODES.index(lm) for lm in modes], dtype=torch.long, device=dev),
+                others_idx=torch.tensor([modes.index(lm) for lm in others], dtype=torch.long, device=dev),  # long also when empty
+                odd_idx=torch.tensor([modes.index(lm) for lm in odd], dtype=torch.long, device=dev),  # long also when empty
+                odd_in_others=torch.tensor([others.index(lm) for lm in odd], dtype=torch.long, device=dev),  # long also when empty
                 m=torch.tensor([lm[1] for lm in modes], dtype=torch.float64, device=dev),
                 m_odd=torch.tensor([lm[1] for lm in odd], dtype=torch.float64, device=dev),
                 base=torch.arange(-4096 + 100, 100, 4096 / L, dtype=torch.float64, device=dev),
@@ -558,6 +565,8 @@ class DANSur(SurrogateEvaluator):
         single = self.post_precision == 'single'
         rdt, cdt = (torch.float32, torch.complex64) if single else (torch.float64, torch.complex128)
         h = x if x.is_complex() else self._sur_dimless(x)  # (n, K, L) complex64 modes (x: their network input)
+        if k['net_idx'] is not None:  # a subset of the modes (e.g. (2,2) only)
+            h = h[:, k['net_idx']]
         n, K, L = h.shape
         base = k['base']
         domain = base.expand(n, -1)
