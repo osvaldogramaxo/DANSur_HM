@@ -195,25 +195,52 @@ class PNAmplitudes:
     def __init__(self, q, chi1, chi2, device='cpu', modes=MODES):
         q, chi1, chi2, eta, delta = _params(q, chi1, chi2)
         n, entries = len(q), []
+        # one binary: Python floats (the same IEEE arithmetic, without the overhead of ~500 NumPy calls)
+        p = (eta, delta, chi1, chi2) if n > 1 else tuple(float(v[0]) for v in (eta, delta, chi1, chi2))
         for lm in modes:
-            coeffs, amplog = _pn_amp_coeffs(*lm, eta, delta, chi1, chi2)
+            coeffs, amplog = _pn_amp_coeffs(*lm, *p)
             for k, ck in enumerate(list(coeffs) + [amplog]):  # k = 8: the x^3 log(16 x) term
                 if not (isinstance(ck, (int, float, complex)) and ck == 0):
                     entries.append((lm, k, ck))
         Z = np.empty((n, 2 * len(entries)))
         for j, (_, _, ck) in enumerate(entries):
             Z[:, 2 * j], Z[:, 2 * j + 1] = np.real(ck), np.imag(ck)
-        keep = np.flatnonzero(np.any(Z != 0, axis=0))  # parts that vanish for the whole batch are skipped
-        K = torch.as_tensor(Z[:, keep]).to(device)
-        col = {int(i): K[:, j:j + 1] for j, i in enumerate(keep)}
-        self.terms = {lm: [] for lm in modes}
-        for j, (lm, k, _) in enumerate(entries):
-            re, im = col.get(2 * j), col.get(2 * j + 1)
-            if re is not None or im is not None:
-                self.terms[lm].append((k, re, im))
+        self._Z, self._entries, self._device = Z, entries, device
+        self._terms = None
+        # the same coefficients as one dense (n, n_modes, 9) complex tensor, for evaluate_dense
+        D = np.zeros((n, len(modes), 9), dtype=np.complex128)
+        for lm, k, ck in entries:
+            D[:, modes.index(lm), k] += ck
+        self.modes = list(modes)
+        self.dense = torch.as_tensor(D).to(device)
+
+    @property
+    def terms(self):
+        """Per-term (n, 1) columns for evaluate (PhenomTInspiral); built on first use, since DANSur's inter-mode
+        phases use evaluate_dense only."""
+        if self._terms is None:
+            Z, entries = self._Z, self._entries
+            keep = np.flatnonzero(np.any(Z != 0, axis=0))  # parts that vanish for the whole batch are skipped
+            K = torch.as_tensor(Z[:, keep]).to(self._device)
+            col = {int(i): K[:, j:j + 1] for j, i in enumerate(keep)}
+            self._terms = {lm: [] for lm in self.modes}
+            for j, (lm, k, _) in enumerate(entries):
+                re, im = col.get(2 * j), col.get(2 * j + 1)
+                if re is not None or im is not None:
+                    self._terms[lm].append((k, re, im))
+        return self._terms
 
     def needs_log(self, modes):
         return any(k == 8 for lm in modes for k, _, _ in self.terms[lm])
+
+    def evaluate_dense(self, v, modes):
+        """{(l, m): H_lm (n,) complex} at v (n,) = x^(1/2), in a few kernels: the powers v^0 ... v^7 and
+        v^6 log(16 v^2) as an (n, 9) matrix contracted with the dense coefficients."""
+        v = v.to(torch.float64)
+        P = torch.cat([v[:, None] ** torch.arange(8, device=v.device), (v ** 6 * torch.log(16 * v * v))[:, None]], 1)
+        idx = [self.modes.index(lm) for lm in modes]
+        H = torch.einsum('nmk,nk->nm', self.dense[:, idx], P.to(self.dense.dtype))
+        return {lm: H[:, j] for j, lm in enumerate(modes)}
 
     def evaluate(self, pw, modes):
         """{(l, m): [Re H_lm, Im H_lm]} for powers pw[k] = x^(k/2), k = 1 ... 7, and pw[8] = x^3 log(16 x);

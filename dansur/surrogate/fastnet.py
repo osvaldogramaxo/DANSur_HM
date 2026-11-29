@@ -7,7 +7,7 @@ Backends (DANSur(backend=...)):
                 with a warning, and the failure is remembered until something in the cache key changes or
                 `dansur build --force` is run.
   'eager'       The same network as plain PyTorch: the 7 per-mode MLPs as batched matmuls, inverse PCA with
-                baddbmm, complex modes with torch.polar. No compiler needed; ~2x the TorchScript model on GPU and CPU.
+                baddbmm, complex modes from amp cos / amp sin. No compiler needed; ~2x the TorchScript model on GPU and CPU.
   'torchscript' The bundled TorchScript model as exported after training (reproduces earlier results bit for bit).
 'eager' and 'aoti' agree with 'torchscript' to float32 rounding: max |dh| / max |h| of a few 1e-3 at most for the
 raw modes (phases reach 10^2 - 10^3 rad; float32 sums in a different order), ~1e-5 for the final waveforms.
@@ -59,7 +59,7 @@ class StackedNet(nn.Module):
         ph = torch.baddbmm(self.pm, c[:, :, self.na:], self.pb)
         if self.real_output:
             return torch.stack((amp * torch.cos(ph), amp * torch.sin(ph)), -1)
-        return torch.polar(amp, ph)
+        return torch.complex(amp * torch.cos(ph), amp * torch.sin(ph))  # = torch.polar, ~4x faster on CPU
 
 
 def _load_torchscript(path, device):

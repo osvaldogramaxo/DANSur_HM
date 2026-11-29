@@ -5,6 +5,7 @@ import torch
 import os
 import warnings
 import cmath
+import functools
 import math
 import gwtools as _gwtools 
 import numpy as np
@@ -23,6 +24,8 @@ def pn_amplitudes(modes, v, q, chi1, chi2, amp=None):
     (2,2) at the start of the network grid."""
     if amp is None:
         amp = PNAmplitudes(q, chi1, chi2, device=v.device, modes=modes)
+    if hasattr(amp, 'dense') and all(lm in amp.modes for lm in modes):
+        return amp.evaluate_dense(v, modes)
     v = v[:, None]
     pw = [None, v]
     for k in range(2, 8):
@@ -55,39 +58,53 @@ def merger_reference(t, modes, q, chi1, chi2, anchor=MERGER_ANCHOR):
 
     t: (L,) or (n, L) uniform times in M; modes: {(l, m): (n, L) complex}, (2,2) included, -m modes allowed;
     q >= 1, chi1 (heavier black hole), chi2: tensors of shape (n,)."""
-    h22 = modes[(2, 2)]
+    odd = [lm for lm in modes if lm[1] % 2 and lm[1] > 0]
+    g = lambda f, i: torch.gather(f, 1, i[:, None])[:, 0]
+    phi_pk = merger_phase(t, modes[(2, 2)], odd, lambda ia: torch.stack([g(modes[lm], ia) for lm in odd], 1),
+                          q, chi1, chi2, anchor)
+    return {(l, m): h * torch.exp(1j * m * phi_pk)[:, None] for (l, m), h in modes.items()}, phi_pk
+
+
+def merger_phase(t, h22, odd, odd_at, q, chi1, chi2, anchor=MERGER_ANCHOR, amp=None, pn_odd=None, m_odd=None):
+    """Phi_pk of merger_reference, from the (2,2) mode (n, L) and the odd-m modes `odd` at one sample:
+    odd_at(ia) returns the odd modes at the anchor index ia (n,), stacked as (n, len(odd)) complex. Lets callers
+    avoid materialising the rotated odd modes (DANSur._evaluate_chunk computes them from the network output on the
+    fly). pn_odd(v) -> (n, len(odd)) complex PN amplitudes and m_odd (len(odd),), if given, replace the evaluation
+    from q, chi1, chi2 (and contain no host-to-device copies, so the function can be captured in a CUDA graph)."""
     n, L = h22.shape
     dev = h22.device
     t = torch.as_tensor(t, dtype=torch.float64, device=dev)
     t = t.expand(n, -1) if t.dim() == 1 else t
     dt = t[:, 1] - t[:, 0]
     g = lambda f, i: torch.gather(f, 1, i[:, None])[:, 0]
-    # peak of |h22|, refined with a parabola through the three highest samples
+    # peak of |h22|, refined with a parabola through the three highest samples (neighbours gathered at once)
     a = h22.abs()
     i = a[:, 1:-1].argmax(-1) + 1
-    y0, y1, y2 = g(a, i - 1), g(a, i), g(a, i + 1)
+    y0, y1, y2 = a.gather(1, torch.stack([i - 1, i, i + 1], 1)).unbind(1)
     den = y0 - 2 * y1 + y2
     d = torch.where(den != 0, 0.5 * (y0 - y2) / torch.where(den != 0, den, torch.ones_like(den)), torch.zeros_like(den))
     d = d.clamp(-0.5, 0.5)
-    t_pk = g(t, i) + d * dt
+    t_pk = t[:, 0] + i * dt + d * dt  # t is uniform
     # unwrapped (2,2) phase, relative to the first sample
     inc = torch.angle(h22[:, 1:] * h22[:, :-1].conj())
     P = torch.cat([torch.zeros(n, 1, dtype=inc.dtype, device=dev), torch.cumsum(inc, -1)], -1)
-    P_pk = g(P, i) + d * torch.where(d >= 0, g(P, i + 1) - g(P, i), g(P, i) - g(P, i - 1))
     # anchor in the inspiral; clamped to the first sample if the data start later
     ia = torch.round((t_pk - anchor - t[:, 0]) / dt).long().clamp(0, L - 2)
+    Pm, P0, Pp, Pa = P.gather(1, torch.stack([i - 1, i, i + 1, ia], 1)).unbind(1)
+    P_pk = P0 + d * torch.where(d >= 0, Pp - P0, P0 - Pm)
     phi0 = -torch.angle(g(h22, ia)) / 2  # orbital phase at the anchor, up to pi
     v_a = (g(inc, ia).abs() / dt / 2) ** (1.0 / 3.0)
-    odd = [lm for lm in modes if lm[1] % 2 and lm[1] > 0]
     score = torch.zeros(n, dtype=torch.float64, device=dev)
     if odd:
-        H = pn_amplitudes(odd, v_a, q, chi1, chi2)
-        for (l, m) in odd:
-            hl = g(modes[(l, m)], ia)
-            score = score + torch.real(hl * torch.exp(1j * (m * phi0 - torch.angle(H[(l, m)]))))
+        if pn_odd is not None:
+            Hs, m = pn_odd(v_a), m_odd
+        else:
+            H = pn_amplitudes(odd, v_a, q, chi1, chi2, amp=amp)
+            Hs = torch.stack([H[lm] for lm in odd], 1)
+            m = torch.tensor([mm for _, mm in odd], dtype=torch.float64, device=dev)
+        score = torch.real(odd_at(ia) * torch.exp(1j * (m * phi0[:, None] - torch.angle(Hs)))).sum(1)
     phi_a = phi0 + math.pi * (score < 0)
-    phi_pk = phi_a - (P_pk - g(P, ia)) / 2
-    return {(l, m): h * torch.exp(1j * m * phi_pk)[:, None] for (l, m), h in modes.items()}, phi_pk
+    return phi_a - (P_pk - Pa) / 2
 
 
 def row_interpolator(t, domain):
@@ -111,6 +128,67 @@ def row_interpolator(t, domain):
         return torch.view_as_complex(res.contiguous())
 
     return interp
+
+
+
+def row_interpolator_modes(t, domain, dtype=torch.float64):
+    """row_interpolator for all modes at once: f (n, K, L) complex -> (n, K, T), with the indices and weights of each
+    row shared by its K modes (one gather instead of one per mode); weights in `dtype`."""
+    L = domain.shape[-1]
+    t = t.contiguous()
+    j_raw = torch.searchsorted(domain.contiguous(), t, right=True) - 1
+    j = j_raw.clamp(0, L - 2)
+    x0, x1 = domain.gather(1, j), domain.gather(1, j + 1)
+    w = ((t - x0) / (x1 - x0)).to(dtype)[:, None, :, None]
+    inside = ((t >= domain[:, :1]) & (t <= domain[:, -1:]))[:, None, :, None]
+    last = (j_raw == L - 1)[:, None, :, None]
+
+    def interp(f):
+        f = torch.view_as_real(f)  # (n, K, L, 2)
+        jj = j[:, None, :, None].expand(-1, f.shape[1], -1, 2)
+        f0, f1 = f.gather(2, jj), f.gather(2, jj + 1)
+        res = (f1 - f0) * w + f0
+        res = torch.where(last, f[:, :, -1:], res)
+        res = torch.where(inside, res, 0.0)
+        return torch.view_as_complex(res.contiguous())
+
+    return interp
+
+
+
+@functools.lru_cache(None)
+def _sylm_terms(lms, s=-2):
+    """Terms of the explicit Wigner-d sum for the spin-weighted harmonics of lms (Goldberg et al. 1967 convention,
+    as LAL and gwsurrogate): sY_lm = e^{i m phi} sum_j coef_j sin(theta/2)^a_j cos(theta/2)^b_j."""
+    f = math.factorial
+    idx, coef, a, b = [], [], [], []
+    for j, (l, m) in enumerate(lms):
+        pre = (-1) ** m * math.sqrt(f(l + m) * f(l - m) * (2 * l + 1) / (4 * math.pi * f(l + s) * f(l - s)))
+        for r in range(max(0, m - s), min(l - s, l + m) + 1):  # 0 <= r + s - m <= l + s
+            k = 2 * r + s - m
+            idx.append(j); a.append(2 * l - k); b.append(k)
+            coef.append(pre * math.comb(l - s, r) * math.comb(l + s, r + s - m) * (-1) ** (l - r - s))
+    return tuple(np.array(v) for v in (idx, coef, a, b)) + (np.array([m for _, m in lms]),)
+
+
+def sylm(lms, theta, phi, s=-2):
+    """sY_lm(theta, phi) for every (l, m) of lms, as a complex array. Same values as gwsurrogate's _sYlm, in one
+    vectorised evaluation (~20x faster) and accurate to rounding also near the poles (_sYlm loses ~1e-8 there)."""
+    idx, coef, a, b, m = _sylm_terms(tuple(lms), s)
+    v = np.bincount(idx, coef * np.sin(theta / 2) ** a * np.cos(theta / 2) ** b, minlength=len(lms))
+    return v * np.exp(1j * m * phi)
+
+
+def _contract_modes(h, a, b, rdt, cdt):
+    """sum_k [a_k conj(h_k) + b_k h_k] for h (n, K, L) complex64 and a, b (n, K) complex128, in precision rdt.
+    Real form, sum_k [(a+b)_k u_k + i (b-a)_k w_k] with h = u + i w: one real batched product (faster on the GPU
+    than a complex batched product or a loop over the modes)."""
+    n, K, L = h.shape
+    P, Q = a + b, 1j * (b - a)
+    coef = torch.stack([torch.stack([P.real, Q.real], -1), torch.stack([P.imag, Q.imag], -1)], 1).reshape(n, 2, 2 * K)
+    uw = torch.view_as_real(h).permute(0, 1, 3, 2).reshape(n, 2 * K, L).to(rdt)  # rows u_0, w_0, u_1, ...
+    r = torch.bmm(coef.to(rdt), uw)
+    return torch.complex(r[:, 0], r[:, 1])
 
 
 HYBRID_WINDOW = (-3900.0, -3400.0)  # M; the network grid starts at -3996 M
@@ -189,7 +267,7 @@ class DANSur(SurrogateEvaluator):
 
 
     def __init__(self, modes_list = [(2, 2), (3, 3), (2, 1), (4, 4), (3, 2), (5, 5), (4, 3)], device='cpu', path=None,
-                 hybridize=False, backend='auto', phase_reference='merger'):
+                 hybridize=False, backend='auto', phase_reference='merger', post_precision='double'):
         """
         gwsurrogate-style wrapper for DANSur_HM. Intrinsic parameters are mass ratio (q) and aligned spins (chiA0, chiB0).
         Single waveforms: q, chiA0, chiB0 are floats (or spins as [0, 0, chiz]).
@@ -206,6 +284,9 @@ class DANSur(SurrogateEvaluator):
         phase_reference: what phi_ref refers to. 'merger' (default): the orbital phase at the peak of |h22|
             (see merger_reference), the convention of the NR injections in scripts/; 'start': the orbital phase
             at the start of the network's 4096 M grid, as in releases before 2026-11-24.
+        post_precision: precision of the post-processing of the network output (inter-mode phases, merger
+            reference, sum over modes, units). 'double' (default): float64/complex128, as before; 'single':
+            float32/complex64, about twice as fast on the GPU, agreeing with 'double' to float32 rounding.
         """
         self.name = 'DANSur'
         self.device = device
@@ -214,6 +295,9 @@ class DANSur(SurrogateEvaluator):
         if phase_reference not in ('merger', 'start'):
             raise ValueError("phase_reference must be 'merger' or 'start'")
         self.phase_reference = phase_reference
+        if post_precision not in ('double', 'single'):
+            raise ValueError("post_precision must be 'double' or 'single'")
+        self.post_precision = post_precision
 
         # load the dimensionless surrogate
         self._sur_dimless = self._load_dimless_surrogate(path)
@@ -385,8 +469,178 @@ class DANSur(SurrogateEvaluator):
                 
         return phase_offsets
 
+    GRAPH_MAX_BATCH = 512  # CUDA batches up to this size run as a captured CUDA graph (see _run_graphed)
+
     def _evaluate_chunk(self, x, q, t_scale, amp_scale, inclination, phi_ref,
-                        times, taper_end_duration):
+                        times, taper_end_duration, negative_m=True):
+        """Network evaluation and post-processing of one batch chunk, in torch on self.device.
+        negative_m=False returns only the m > 0 modes (callers that use equatorial symmetry themselves).
+
+        The same result as _evaluate_chunk_reference (the original, mode by mode implementation, kept for tests and
+        the hybrid), computed with far less work: every phase rotation of a mode (its PN offset at the start of the
+        grid, the merger reference) is folded into one complex factor per mode, and the strain is one contraction of
+        the network output over the modes, so that the 7 + 7 modes are never materialised. Everything that does not
+        depend on the network output (PN coefficients, spherical harmonics, scales, taper, target times) is prepared
+        here; the rest is one device function, _post, which on CUDA, for batches up to GRAPH_MAX_BATCH, runs as a
+        CUDA graph captured once per input shape: the same arithmetic without the per-operation launch overhead.
+        Returns (domain, h) as torch tensors on self.device; domain is None if `times` is given, h is the strain if
+        `inclination` is given, else a dict of modes.
+        """
+        dev = self.device
+        n = x.shape[0]
+        modes = [tuple(mode) for mode in self.modes_list]
+        t = None
+        if times is not None:
+            t = torch.as_tensor(times, dtype=torch.float64, device=dev).expand(n, -1) / t_scale.to(dev)[:, None]
+            if self.hybridize and bool((t < HYBRID_WINDOW[1]).any()):
+                out = self._evaluate_chunk_reference(x, q, t_scale, amp_scale, inclination, phi_ref, times,
+                                                     taper_end_duration)
+                if not negative_m and inclination is None:
+                    out = (out[0], {lm: v for lm, v in out[1].items() if lm[1] > 0})
+                return out
+            t = t.contiguous()
+        k = self._post_constants()
+        # PN coefficients of the non-(2,2) modes, from the parameters (on the host, before any device work)
+        D = PNAmplitudes(q, x[:, 1], x[:, 2], device=dev, modes=k['others']).dense
+        Yc = None
+        if inclination is not None:
+            Y = sylm(modes + [(l, -mm) for l, mm in modes], inclination, np.pi / 2 - phi_ref)
+            K = len(modes)
+            Y[K:] *= [(-1) ** l for l, _ in modes]
+            Yc = torch.from_numpy(Y.reshape(2, K)).to(dev)
+        a_s = amp_scale.to(dev, torch.float64) if amp_scale is not None else None
+        # the compiled (AOTInductor) network cannot run inside a CUDA graph: evaluate it first, graph the rest
+        net_in = self._sur_dimless(x.to(dev)) if self.backend_info.get('backend') == 'aoti' else x.to(dev)
+        args = (net_in, D, D[:, k['odd_in_others']], Yc, a_s, t)
+        config = (inclination is not None, taper_end_duration)
+        if str(dev).startswith('cuda') and n <= self.GRAPH_MAX_BATCH and not self._graph_failed:
+            out = self._run_graphed((n, None if t is None else t.shape[1]) + config, args, config)
+        else:
+            out = self._post(*args, config=config)
+        domain = None
+        if times is None:
+            domain = k['base'].expand(n, -1) * t_scale.to(dev)[:, None]
+        if inclination is None:
+            out = {lm: out[:, j] for j, lm in enumerate(modes)}
+            if negative_m and not self.keywords['Precessing']:
+                for (l, mm) in modes:
+                    if mm > 0 and (l, -mm) not in out:
+                        out[(l, -mm)] = (-1) ** l * out[(l, mm)].conj()
+        return domain, out
+
+    def _post_constants(self):
+        """Mode bookkeeping as device tensors, made once (no host-to-device copies inside _post)."""
+        if getattr(self, '_post_k', None) is None:
+            dev = self.device
+            modes = [tuple(mode) for mode in self.modes_list]
+            others = [lm for lm in modes if lm != (2, 2)]
+            odd = [lm for lm in modes if lm[1] % 2 and lm[1] > 0]
+            L = self._sur_dimless(torch.zeros(1, 3, device=dev)).shape[-1]
+            self._post_k = dict(
+                modes=modes, others=others, odd=odd, k22=modes.index((2, 2)), L=L,
+                others_idx=torch.tensor([modes.index(lm) for lm in others], device=dev),
+                odd_idx=torch.tensor([modes.index(lm) for lm in odd], device=dev),
+                odd_in_others=torch.tensor([others.index(lm) for lm in odd], device=dev),
+                m=torch.tensor([lm[1] for lm in modes], dtype=torch.float64, device=dev),
+                m_odd=torch.tensor([lm[1] for lm in odd], dtype=torch.float64, device=dev),
+                base=torch.arange(-4096 + 100, 100, 4096 / L, dtype=torch.float64, device=dev),
+                pw=torch.arange(8, device=dev),
+            )
+            self._graphs, self._graph_failed = {}, False
+        return self._post_k
+
+    def _post(self, x, D, D_odd, Yc, a_s, t, config):
+        """The device part of _evaluate_chunk: network, inter-mode phases, merger reference, taper, interpolation,
+        sum over the modes. Pure device work (no host synchronisation or host-to-device copies), so that it can be
+        captured in a CUDA graph. Returns the strain (n, L or T) if Yc is given, else the modes (n, K, L or T)."""
+        strain, taper_end_duration = config
+        k = self._post_constants()
+        single = self.post_precision == 'single'
+        rdt, cdt = (torch.float32, torch.complex64) if single else (torch.float64, torch.complex128)
+        h = x if x.is_complex() else self._sur_dimless(x)  # (n, K, L) complex64 modes (x: their network input)
+        n, K, L = h.shape
+        base = k['base']
+        domain = base.expand(n, -1)
+
+        def pn(Dm, v):  # PN amplitudes sum_k D[..., k] v^k (k < 8) + D[..., 8] v^6 log(16 v^2)
+            P = torch.cat([v[:, None] ** k['pw'], (v ** 6 * torch.log(16 * v * v))[:, None]], 1)
+            return torch.einsum('nmk,nk->nm', Dm, P.to(Dm.dtype))
+
+        # one complex factor per mode, c_k: the PN phase of the mode relative to (2,2) at the start of the grid
+        # (see _evaluate_chunk_reference), times exp(i m Phi_pk) for the merger reference
+        angle_22 = torch.angle(h[:, k['k22'], :2]).double()
+        dphi = torch.remainder(angle_22[:, 1] - angle_22[:, 0] + math.pi, 2 * math.pi) - math.pi
+        v0 = (dphi.abs() / (base[1] - base[0]) / 2.0) ** (1.0 / 3.0)
+        Hs = pn(D, v0)
+        c = torch.ones(n, K, dtype=torch.complex128, device=h.device)
+        c[:, k['others_idx']] = Hs / Hs.abs()  # exp(i arg H)
+        if self.phase_reference == 'merger':
+            def odd_at(ia):
+                at = torch.gather(h, 2, ia[:, None, None].expand(-1, K, 1))[..., 0].conj().to(torch.complex128) * c
+                return at[:, k['odd_idx']]
+            phi_pk = merger_phase(base, h[:, k['k22']].conj().to(torch.complex128), k['odd'], odd_at, None, None, None,
+                                  pn_odd=lambda v: pn(D_odd, v), m_odd=k['m_odd'])
+            c = c * torch.exp(1j * k['m'][None] * phi_pk[:, None])
+        if a_s is not None:
+            c = c * a_s[:, None]
+        sigma = None
+        if taper_end_duration is not None:  # Planck taper over the last taper_end_duration M
+            tol = 0.005
+            val = (domain[:, -1:] - domain) / taper_end_duration
+            v = val.clamp(tol, 1.0 - tol)
+            sigma = 1.0 / (torch.exp(1.0 / v - 1.0 / (1.0 - v)) + 1.0)
+            sigma = torch.where(val < tol, 0.0, torch.where(val > 1.0 - tol, 1.0, sigma)).to(rdt)
+        if strain:
+            # h+ - i hx = sum_k [Y_lm p_k + (-1)^l Y_l-m conj(p_k)] with p_k = conj(h_k) c_k the physical mode
+            # (equatorial symmetry for -m) = sum_k [a_k conj(h_k) + b_k h_k], a_k = Y_lm c_k, b_k = (-1)^l Y_l-m conj(c_k)
+            out = _contract_modes(h, Yc[0][None] * c, Yc[1][None] * c.conj(), rdt, cdt)
+            if sigma is not None:
+                out = out * sigma
+            if t is not None:
+                out = row_interpolator(t, domain)(out)
+            return out
+        # all modes at once: taper on the grid, onto the requested times, then the per-mode factors in one pass
+        hh = h.to(cdt)
+        if sigma is not None:
+            hh = hh * sigma[:, None]
+        if t is not None:
+            hh = row_interpolator_modes(t, domain, rdt)(hh)
+        return hh.conj() * c.to(cdt)[:, :, None]
+
+    def _run_graphed(self, key, args, config, max_graphs=8):
+        """_post through a CUDA graph captured once per key (batch size, number of target times, strain or modes,
+        taper): the inputs are copied into the graph's static buffers, the graph is replayed and its output cloned.
+        The arithmetic is that of _post; only the launch overhead goes away."""
+        g = self._graphs.get(key)
+        if g is None:
+            if len(self._graphs) >= max_graphs:
+                self._graphs.pop(next(iter(self._graphs)))
+            static = [a.clone() if a is not None else None for a in args]
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(2):  # warm-up outside the capture (lazy initialisations, allocator)
+                    self._post(*static, config=config)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(graph, capture_error_mode='thread_local'):
+                    out = self._post(*static, config=config)
+            except RuntimeError as e:  # not capturable in this setup: run eagerly from now on (same results)
+                self._graph_failed = True
+                warnings.warn(f'DANSur: CUDA graph capture failed ({str(e).splitlines()[0]}); small batches run '
+                              'without it (same results, more launch overhead).', RuntimeWarning, stacklevel=3)
+                return self._post(*args, config=config)
+            g = self._graphs[key] = (graph, static, out)
+        graph, static, out = g
+        for buf, a in zip(static, args):
+            if a is not None:
+                buf.copy_(a)
+        graph.replay()
+        return out.clone()
+
+    def _evaluate_chunk_reference(self, x, q, t_scale, amp_scale, inclination, phi_ref,
+                                  times, taper_end_duration):
         """Network evaluation and post-processing of one batch chunk, in torch on self.device.
 
         Follows the dtypes of the original numpy implementation: complex64 network

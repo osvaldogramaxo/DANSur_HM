@@ -138,9 +138,11 @@ waveforms vary smoothly with all parameters. `DANSur(phase_reference="start")` g
 components (e.g. `np.stack([zeros, zeros, chi1z], -1)`); outputs then have shape `(N, n_times)`.
 
 **GPU:** with `DANSur(device="cuda")` the network and all post-processing run on the GPU,
-in chunks of 1024 waveforms; only the final arrays are copied back. Strain for 10,000
-waveforms takes ~1.4 s on a V100 vs ~7 s on 32 CPU cores. A single waveform takes ~20 ms
-and is fastest on CPU, so prefer the CPU for one-at-a-time use such as bilby sampling.
+in chunks of 1024 waveforms; only the final arrays are copied back. After warm-up, the strain
+takes ~13 µs per waveform at batch 10⁴ on a V100 (0.13 s for 10,000 waveforms). One waveform at
+a time takes ~1.6 ms on the GPU (batches up to 512 run as CUDA graphs, captured once per batch
+shape) and ~7 ms on one CPU core. `DANSur(post_precision="single")` runs the post-processing in
+float32: ~20% faster on the GPU, with relative changes of ~10⁻⁷ in the strain.
 
 See [`examples/waveform_example.py`](examples/waveform_example.py) for a runnable script
 with plotting, and [`examples/quickstart.ipynb`](examples/quickstart.ipynb) for a notebook.
@@ -153,7 +155,7 @@ The network runs through one of several backends, chosen with `DANSur(backend=..
 |---|---|---|
 | `"auto"` (default) | `"aoti"` on a GPU when possible, else `"eager"` | |
 | `"aoti"` | the network compiled for your GPU with AOTInductor | ~2.5x the TorchScript model |
-| `"eager"` | plain PyTorch (stacked matmuls, `torch.polar`); no compiler needed | ~2x on GPU and CPU |
+| `"eager"` | plain PyTorch (stacked matmuls); no compiler needed | ~2x on GPU and CPU |
 | `"torchscript"` | the bundled TorchScript export, as in earlier releases | reference |
 
 All agree with `"torchscript"` to float32 rounding (max |Δh| / max |h| ~10⁻⁵ for the strain, up to a

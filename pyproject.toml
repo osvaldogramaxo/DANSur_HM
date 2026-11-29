@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dansur-hm"
-version = "1.0.0"
+version = "2.0.0"
 description = "DANSur: Dual-stage Artificial Neural Surrogate for higher-mode gravitational wave signals"
 readme = "README.md"
 license = {file = "LICENSE"}

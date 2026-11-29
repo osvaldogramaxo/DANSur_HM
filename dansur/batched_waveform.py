@@ -89,7 +89,8 @@ def dansur_modes(model):
         k = torch.arange(T, device=dev)
         n0 = torch.round(T - model.t_end * t_scale.to(dev) / dt).long().clamp(0, T - 1)
         times_relative = (k[None, :] - n0[:, None]) * dt
-        _, modes = model._evaluate_chunk(x, q, t_scale, torch.as_tensor(amp_scale), None, 0.0, times_relative, None)
+        _, modes = model._evaluate_chunk(x, q, t_scale, torch.as_tensor(amp_scale), None, 0.0, times_relative, None,
+                                         negative_m=False)  # only m > 0 are placed (see below)
         roll = (k[None, :] + n0[:, None]) % T
 
         # H_m = sum_l Ylm(theta_jn, pi/2) h_lm. For aligned spins h_{l,-m} = (-1)^l conj(h_lm),
