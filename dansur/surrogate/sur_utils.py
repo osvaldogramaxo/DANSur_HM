@@ -573,7 +573,7 @@ class DANSur(SurrogateEvaluator):
         v0 = (dphi.abs() / (base[1] - base[0]) / 2.0) ** (1.0 / 3.0)
         Hs = pn(D, v0)
         c = torch.ones(n, K, dtype=torch.complex128, device=h.device)
-        c[:, k['others_idx']] = Hs / Hs.abs()  # exp(i arg H)
+        c[:, k['others_idx']] = torch.exp(1j * torch.angle(Hs))  # exp(i arg H); finite where H = 0 (q = 1: odd modes)
         if self.phase_reference == 'merger':
             def odd_at(ia):
                 at = torch.gather(h, 2, ia[:, None, None].expand(-1, K, 1))[..., 0].conj().to(torch.complex128) * c
